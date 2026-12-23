@@ -6,6 +6,7 @@ use std::time::Instant;
 use super::boundary::Boundary;
 use super::curve::{bezier, segments, Row, Spline};
 use super::cuts::{certify, reject, rows, Arm, Cut};
+use super::optimizer::{Optimizer, Solver, Work, COARSE};
 use super::socp::{Limits, Problem, Scale, Secant, Solution};
 use crate::certify::{EdgeCheck, Verdict};
 use crate::cutbuilder::lifecycle::on_accept;
@@ -43,6 +44,16 @@ pub struct Seconds {
     pub total: f64,
 }
 
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub velocities: Option<[Vec<f64>; 2]>,
+    pub arm: Arm,
+    pub max_solves: usize,
+    pub trace: bool,
+    pub solver: Solver,
+    pub coarse: bool,
+}
+
 /// One solve and what became of its candidate.
 #[derive(Clone, Debug)]
 pub struct Step {
@@ -52,6 +63,10 @@ pub struct Step {
     pub secant: Option<Secant>,
     /// Its `t1` was short of `sqrt(t2)`, so the candidate was not looked at.
     pub leomanni: bool,
+    /// Solved to the full tolerance.
+    pub fine: bool,
+    /// The solves it took to hold the time ladder by tangents, beyond the first.
+    pub tangents: usize,
     pub cuts_in_force: usize,
     /// Empty if there is no candidate.
     pub checks: Vec<EdgeCheck>,
@@ -80,6 +95,7 @@ pub struct Run {
     pub peak_rows: usize,
     pub peak_cuts: usize,
     pub iterations: usize,
+    pub work: Work,
     pub queries: Queries,
     pub seconds: Seconds,
     pub trace: Vec<Step>,
@@ -124,17 +140,18 @@ fn check_ends(b: &Spline, h: f64, ends: &Boundary) -> Result<(), String> {
 ///
 /// `t2` is a lower bound only up to the weight of the path length in the objective. Where the seed is
 /// many times slower than the answer, the chord can cut off curves a few percent shorter.
-#[allow(clippy::too_many_arguments)]
+///
+/// With `coarse` a solve is first made to a low tolerance, which is enough to find where a candidate
+/// collides. What such an answer cannot decide is decided by solving again to the full tolerance:
+/// whether a free candidate is the new incumbent, and whether the run ends.
 pub fn solve(
     oracle: &impl ConstraintOracle,
     seed: &Spline,
     h: f64,
-    velocities: Option<[Vec<f64>; 2]>,
     limits: &Limits,
-    arm: Arm,
-    max_solves: usize,
-    trace: bool,
+    options: Options,
 ) -> Result<Run, String> {
+    let Options { velocities, arm, max_solves, trace, solver, coarse } = options;
     let begin = Instant::now();
     let count = segments(seed);
     let blocked = certify(oracle, seed).iter().position(|c| c.verdict != Verdict::Free);
@@ -165,7 +182,7 @@ pub fn solve(
     let mut seconds = Seconds { seed_check: begin.elapsed().as_secs_f64(), ..Default::default() };
     let oracle = &Counted::new(oracle);
     let assemble = Instant::now();
-    let problem = Problem::new(ends.clone(), limits, scale)?;
+    let mut optimizer = Optimizer::new(Problem::new(ends.clone(), limits, scale)?, solver);
     seconds.socp_assemble = assemble.elapsed().as_secs_f64();
 
     let mut objective = scale.objective(seed, h * h, &ends);
@@ -185,6 +202,7 @@ pub fn solve(
         peak_rows: 0,
         peak_cuts: 0,
         iterations: 0,
+        work: Work::default(),
         queries: Queries::default(),
         seconds,
         trace: vec![],
@@ -202,67 +220,91 @@ pub fn solve(
             high: time[1],
             share: (time[0] / time[1].sqrt()).min(1.0),
         });
-        let solution = problem.solve(&force, secant)?;
-        run.seconds.socp_assemble += solution.seconds[0];
-        run.seconds.clarabel_solve += solution.seconds[1];
-        run.iterations += solution.iterations as usize;
-        let mut step = Step {
-            solution,
-            rows: if trace { force } else { vec![] },
-            secant,
-            leomanni: false,
-            cuts_in_force: cuts.len(),
-            checks: vec![],
-            accepted: false,
-            hits: vec![],
-            added: 0,
-            dropped: 0,
-        };
-        let mut exit = None;
-        let [t1, t2] = [step.solution.t1, step.solution.t2];
-        let h = t1.max(t2.sqrt());
-        let (t_inc, t) = (duration(run.h), duration(h));
-        let converged = t_inc - t < REL_TOL * t_inc;
-        if moving && step.solution.b.is_some() {
-            run.leomanni_gap_max = run.leomanni_gap_max.max(1.0 - t1 / t2.sqrt());
-            step.leomanni = !converged && t1 < t2.sqrt() * (1.0 - LADDER_TOL);
-        }
-        if step.solution.b.is_none() {
-            exit = Some("solver_failure");
-        } else if moving && converged {
-            exit = Some("converged_lower_bound");
-        } else if step.leomanni {
-            run.leomanni_solves += 1;
-            let bound = low.unwrap_or(0.0).max(t2).min(time[1]);
-            let rose = low.is_none_or(|low| bound > low * (1.0 + 1e-9));
-            idle = if rose { 0 } else { idle + 1 };
-            low = Some(bound);
-            exit = (idle >= LADDER_STALL).then_some("leomanni_stall");
-        } else if let Some(cand) = &step.solution.b {
-            idle = 0;
-            let clock = Instant::now();
-            step.checks = certify(oracle, cand);
-            run.seconds.certify += clock.elapsed().as_secs_f64();
-            step.accepted = step.checks.iter().all(|c| c.verdict == Verdict::Free);
-            let clock = Instant::now();
-            if step.accepted {
-                let j = step.solution.objective;
-                run.j_rise_max = run.j_rise_max.max((j - objective) / objective);
-                (run.b, run.h, objective, time) = (cand.clone(), h, j, [t1, t2]);
-                run.accepts.push((run.solves, t));
-                step.dropped = on_accept(&mut cuts, |c| c.slack(cand));
-                // Without the dropped cuts `t2` may be smaller than the bound.
-                low = if step.dropped > 0 { None } else { low.map(|low| low.min(t2)) };
-                exit = converged.then_some("converged_accept");
-            } else if converged {
-                exit = Some("converged_lower_bound");
-            } else {
-                step.hits = reject(oracle, arm, &ends, &run.b, cand, &step.checks, &mut cuts);
-                step.added = cuts.len() - step.cuts_in_force;
-                exit = (!step.hits.iter().any(|x| x.retracted)).then_some("stalled");
+        let mut fine = !coarse;
+        let (step, mut exit) = loop {
+            let before = optimizer.work.tangent_solves;
+            let solution = optimizer.solve(&force, secant, (!fine).then_some(COARSE))?;
+            run.seconds.socp_assemble += solution.seconds[0];
+            run.seconds.clarabel_solve += solution.seconds[1];
+            run.iterations += solution.iterations;
+            let mut step = Step {
+                solution,
+                rows: if trace { force.clone() } else { vec![] },
+                secant,
+                leomanni: false,
+                fine,
+                tangents: optimizer.work.tangent_solves - before,
+                cuts_in_force: cuts.len(),
+                checks: vec![],
+                accepted: false,
+                hits: vec![],
+                added: 0,
+                dropped: 0,
+            };
+            let mut exit = None;
+            let [t1, t2] = [step.solution.t1, step.solution.t2];
+            let h = t1.max(t2.sqrt());
+            let (t_inc, t) = (duration(run.h), duration(h));
+            let converged = t_inc - t < REL_TOL * t_inc;
+            let short = moving && !converged && t1 < t2.sqrt() * (1.0 - LADDER_TOL);
+            if !fine && (step.solution.b.is_none() || converged || short) {
+                fine = true;
+                continue;
             }
-            run.seconds.cut_build += clock.elapsed().as_secs_f64();
-        }
+            if moving && step.solution.b.is_some() {
+                run.leomanni_gap_max = run.leomanni_gap_max.max(1.0 - t1 / t2.sqrt());
+                step.leomanni = short;
+            }
+            if step.solution.b.is_none() {
+                exit = Some("solver_failure");
+            } else if moving && converged {
+                exit = Some("converged_lower_bound");
+            } else if step.leomanni {
+                run.leomanni_solves += 1;
+                let bound = low.unwrap_or(0.0).max(t2).min(time[1]);
+                let rose = low.is_none_or(|low| bound > low * (1.0 + 1e-9));
+                idle = if rose { 0 } else { idle + 1 };
+                low = Some(bound);
+                exit = (idle >= LADDER_STALL).then_some("leomanni_stall");
+            } else if let Some(cand) = &step.solution.b {
+                idle = 0;
+                let clock = Instant::now();
+                step.checks = certify(oracle, cand);
+                run.seconds.certify += clock.elapsed().as_secs_f64();
+                step.accepted = step.checks.iter().all(|c| c.verdict == Verdict::Free);
+                if step.accepted && !fine {
+                    fine = true;
+                    continue;
+                }
+                let clock = Instant::now();
+                if step.accepted {
+                    let j = step.solution.objective;
+                    run.j_rise_max = run.j_rise_max.max((j - objective) / objective);
+                    (run.b, run.h, objective, time) = (cand.clone(), h, j, [t1, t2]);
+                    run.accepts.push((run.solves, t));
+                    step.dropped = on_accept(&mut cuts, |c| c.slack(cand));
+                    // Without the dropped cuts `t2` may be smaller than the bound.
+                    low = if step.dropped > 0 { None } else { low.map(|low| low.min(t2)) };
+                    exit = converged.then_some("converged_accept");
+                } else if converged {
+                    exit = Some("converged_lower_bound");
+                } else {
+                    step.hits = reject(oracle, arm, &ends, &run.b, cand, &step.checks, &mut cuts);
+                    step.added = cuts.len() - step.cuts_in_force;
+                    let stalled = !step.hits.iter().any(|x| x.retracted);
+                    if stalled && !fine {
+                        // A coarse candidate can break a cut in force, and meet it again.
+                        cuts.truncate(step.cuts_in_force);
+                        run.seconds.cut_build += clock.elapsed().as_secs_f64();
+                        fine = true;
+                        continue;
+                    }
+                    exit = stalled.then_some("stalled");
+                }
+                run.seconds.cut_build += clock.elapsed().as_secs_f64();
+            }
+            break (step, exit);
+        };
         // The bound can meet a new incumbent. Then the chord would leave next to nothing to solve for.
         let t_inc = duration(run.h);
         if low.is_some_and(|low| t_inc - duration(low.sqrt()) < REL_TOL * t_inc) {
@@ -280,6 +322,7 @@ pub fn solve(
         let error = norm(&sub(v, given)) / norm(given).max(1.0);
         run.boundary_velocity_error = run.boundary_velocity_error.max(error);
     }
+    run.work = optimizer.work;
     run.queries = oracle.queries();
     run.seconds.total = begin.elapsed().as_secs_f64();
     Ok(run)
@@ -337,6 +380,17 @@ impl<O: ConstraintOracle> ConstraintOracle for Counted<'_, O> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn options(velocities: Option<[Vec<f64>; 2]>, max_solves: usize, trace: bool) -> Options {
+        Options {
+            velocities,
+            arm: Arm::StallSplit,
+            max_solves,
+            trace,
+            solver: Solver::ClarabelCone,
+            coarse: false,
+        }
+    }
     use crate::cutbuilder::tests::Balls;
     use crate::spline::seed::{build, timestep};
     use crate::testing::Rng;
@@ -377,17 +431,8 @@ mod tests {
                 v[trial / 4 % 2] = vec![0.0; 2];
             }
             let Ok(seed) = build(&oracle, &line, &v, &limits, 24) else { continue };
-            let r = solve(
-                &oracle,
-                &seed.b,
-                seed.h,
-                Some(v.clone()),
-                &limits,
-                Arm::StallSplit,
-                80,
-                true,
-            )
-            .unwrap();
+            let r = solve(&oracle, &seed.b, seed.h, &limits, options(Some(v.clone()), 80, true))
+                .unwrap();
             runs += 1;
             assert!(r.exit != "solver_failure");
             converged += usize::from(r.exit.starts_with("converged"));
@@ -428,7 +473,7 @@ mod tests {
         let oracle = Balls { n: 2, dims: 2, balls: vec![(all(9.0), 0.1)], gradient: true };
         let solve = |v: [f64; 2]| {
             let v = [v.to_vec(), all(0.0)];
-            solve(&oracle, &detour(1.2), 0.5, Some(v), &limits, Arm::Plain, 5, false)
+            solve(&oracle, &detour(1.2), 0.5, &limits, options(Some(v), 5, false))
         };
         assert!(
             solve([0.0, 0.0]).is_ok() && solve([0.5, 0.0]).is_err() && solve([2.1, 0.0]).is_err()
@@ -462,9 +507,7 @@ mod tests {
                 steps.map(size).fold(0.0, f64::max)
             });
             let h = (bounds[0] / 2.0).max((bounds[1] / 6.0f64).sqrt());
-            let run = |trace| {
-                solve(&oracle, &seed, h, None, &limits, Arm::StallSplit, 60, trace).unwrap()
-            };
+            let run = |trace| solve(&oracle, &seed, h, &limits, options(None, 60, trace)).unwrap();
             let r = run(true);
             assert!(certify(&oracle, &r.b).iter().all(|c| c.verdict == Verdict::Free));
             assert!(r.j_rise_max <= 1e-6 && r.h <= h * (1.0 + 1e-9), "{} {h}", r.h);
@@ -483,6 +526,6 @@ mod tests {
         let converged = exits.iter().filter(|e| e.starts_with("converged")).count();
         assert!(converged >= 35 && accepts > 40, "{exits:?}");
         let oracle = Balls { n: 2, dims: 2, balls: vec![(vec![0.0, 1.2], 0.1)], gradient: true };
-        assert!(solve(&oracle, &detour(1.2), 1.0, None, &limits, Arm::Plain, 5, false).is_err());
+        assert!(solve(&oracle, &detour(1.2), 1.0, &limits, options(None, 5, false)).is_err());
     }
 }

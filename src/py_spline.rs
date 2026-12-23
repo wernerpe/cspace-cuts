@@ -10,9 +10,10 @@ use crate::py::{hit_dict, ints, kind, matrix, value_error, Array, PyScene};
 use crate::spline::boundary::Boundary;
 use crate::spline::curve::{bezier, Row};
 use crate::spline::cuts::{certify, reject, rows, Arm, Cut};
+use crate::spline::optimizer::{Optimizer, Solver};
 use crate::spline::seed::{build, SeedError};
 use crate::spline::socp::{Limits, Problem, Scale, Secant};
-use crate::spline::solve::solve;
+use crate::spline::solve::{solve, Options};
 
 pyo3::create_exception!(
     cspace_cuts,
@@ -24,6 +25,7 @@ pyo3::create_exception!(
 pub fn add_to(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(certify_c2_bspline, m)?)?;
     m.add_function(wrap_pyfunction!(build_c2_cuts, m)?)?;
+    m.add_class::<C2Optimizer>()?;
     m.add_function(wrap_pyfunction!(solve_c2_socp, m)?)?;
     m.add_function(wrap_pyfunction!(build_c2_velocity_seed, m)?)?;
     m.add("SeedStubCollision", m.py().get_type::<SeedStubCollision>())?;
@@ -231,10 +233,90 @@ fn build_c2_cuts<'py>(
     Ok(out)
 }
 
+/// The optimizer alone, kept from one solve to the next as in a run: its tangents and, for
+/// `active-set`, its working set.
+#[pyclass(module = "cspace_cuts")]
+struct C2Optimizer {
+    optimizer: Optimizer,
+    segments: usize,
+    n: usize,
+}
+
+#[pymethods]
+impl C2Optimizer {
+    #[new]
+    #[pyo3(signature = (start, goal, N, limits, h_ref, path_ref, v_start = None, v_goal = None,
+                        solver = "clarabel-socp"))]
+    #[allow(non_snake_case, clippy::too_many_arguments)]
+    fn new(
+        start: Array,
+        goal: Array,
+        N: usize,
+        limits: &Bound<PyDict>,
+        h_ref: f64,
+        path_ref: f64,
+        v_start: Option<Array>,
+        v_goal: Option<Array>,
+        solver: &str,
+    ) -> PyResult<C2Optimizer> {
+        let start = vector("start", &start, None)?;
+        let n = start.len();
+        let goal = vector("goal", &goal, Some(n))?;
+        if N < 3 || n == 0 {
+            return Err(value_error("a spline needs N >= 3 segments and a coordinate"));
+        }
+        let (limits, v) = (self::limits(limits, n)?, velocities(v_start, v_goal, n)?);
+        if v.is_some() && N < 4 {
+            return Err(value_error("prescribed velocities need N >= 4 segments"));
+        }
+        let ends = boundary([start, goal], v, N);
+        let scale = Scale { h: positive("h_ref", h_ref)?, path: positive("path_ref", path_ref)? };
+        let problem = Problem::new(ends, &limits, scale).map_err(value_error)?;
+        let optimizer = Optimizer::new(problem, Solver::parse(solver).map_err(value_error)?);
+        Ok(C2Optimizer { optimizer, segments: N, n })
+    }
+
+    #[pyo3(signature = (rows, secant = None, tol = None))]
+    fn solve<'py>(
+        &mut self,
+        py: Python<'py>,
+        rows: &Bound<'py, PyAny>,
+        secant: Option<(f64, f64, f64)>,
+        tol: Option<f64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let secant = secant.map(|(low, high, share)| Secant { low, high, share });
+        if secant
+            .is_some_and(|s| !(s.low >= 0.0 && s.high >= s.low && s.high > 0.0 && s.share > 0.0))
+        {
+            return Err(value_error(
+                "secant is (t2_lb, t2_inc, rho) with 0 <= t2_lb <= t2_inc, rho > 0",
+            ));
+        }
+        let rows = read_rows(rows, self.segments, self.n)?;
+        let tol = tol.map(|t| positive("tol", t)).transpose()?;
+        let before = self.optimizer.work;
+        let optimizer = &mut self.optimizer;
+        let answer = py.detach(|| optimizer.solve(&rows, secant, tol)).map_err(value_error)?;
+        let work = self.optimizer.work;
+        let out = PyDict::new(py);
+        out.set_item("status", answer.status)?;
+        out.set_item("B", answer.b.map(|b| matrix(py, &b, self.n)).transpose()?)?;
+        out.set_item("t1", answer.t1)?;
+        out.set_item("t2", answer.t2)?;
+        out.set_item("J", answer.objective)?;
+        out.set_item("violation", answer.violation)?;
+        out.set_item("iterations", answer.iterations)?;
+        out.set_item("seconds", answer.seconds)?;
+        out.set_item("tangents_added", work.tangent_solves - before.tangent_solves)?;
+        out.set_item("fallbacks", work.fallbacks - before.fallbacks)?;
+        Ok(out)
+    }
+}
+
 /// One solve of the optimizer.
 #[pyfunction]
 #[pyo3(signature = (start, goal, N, limits, h_ref, path_ref, rows, v_start = None, v_goal = None,
-                    secant = None))]
+                    secant = None, solver = "clarabel-socp", tol = None))]
 #[allow(non_snake_case, clippy::too_many_arguments)]
 fn solve_c2_socp<'py>(
     py: Python<'py>,
@@ -248,44 +330,19 @@ fn solve_c2_socp<'py>(
     v_start: Option<Array<'py>>,
     v_goal: Option<Array<'py>>,
     secant: Option<(f64, f64, f64)>,
+    solver: &str,
+    tol: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let start = vector("start", &start, None)?;
-    let n = start.len();
-    let goal = vector("goal", &goal, Some(n))?;
-    if N < 3 || n == 0 {
-        return Err(value_error("a spline needs N >= 3 segments and a coordinate"));
-    }
-    let (limits, v) = (self::limits(limits, n)?, velocities(v_start, v_goal, n)?);
-    if v.is_some() && N < 4 {
-        return Err(value_error("prescribed velocities need N >= 4 segments"));
-    }
-    let secant = secant.map(|(low, high, share)| Secant { low, high, share });
-    if secant.is_some_and(|s| !(s.low >= 0.0 && s.high >= s.low && s.high > 0.0 && s.share > 0.0)) {
-        return Err(value_error(
-            "secant is (t2_lb, t2_inc, rho) with 0 <= t2_lb <= t2_inc, rho > 0",
-        ));
-    }
-    let ends = boundary([start, goal], v, N);
-    let scale = Scale { h: positive("h_ref", h_ref)?, path: positive("path_ref", path_ref)? };
-    let rows = read_rows(rows, N, n)?;
-    let answer = py.detach(|| Problem::new(ends, &limits, scale)?.solve(&rows, secant));
-    let answer = answer.map_err(value_error)?;
-    let out = PyDict::new(py);
-    out.set_item("status", answer.status)?;
-    out.set_item("B", answer.b.map(|b| matrix(py, &b, n)).transpose()?)?;
-    out.set_item("t1", answer.t1)?;
-    out.set_item("t2", answer.t2)?;
-    out.set_item("J", answer.objective)?;
-    out.set_item("violation", answer.violation)?;
-    out.set_item("iterations", answer.iterations)?;
-    out.set_item("seconds", answer.seconds)?;
-    Ok(out)
+    let mut optimizer =
+        C2Optimizer::new(start, goal, N, limits, h_ref, path_ref, v_start, v_goal, solver)?;
+    optimizer.solve(py, rows, secant, tol)
 }
 
 /// The whole outer loop from a free seed at timestep `h_seed`.
 #[pyfunction]
 #[pyo3(signature = (scene, B_seed, h_seed, limits, arm = "C2-TV_lerp-h3-stallsplit",
-                    max_solves = 200, threads = 0, trace = false, v_start = None, v_goal = None))]
+                    max_solves = 200, threads = 0, trace = false, v_start = None, v_goal = None,
+                    solver = "clarabel-socp", coarse = false))]
 #[allow(non_snake_case, clippy::too_many_arguments)]
 fn solve_c2_bspline<'py>(
     py: Python<'py>,
@@ -299,17 +356,22 @@ fn solve_c2_bspline<'py>(
     trace: bool,
     v_start: Option<Array<'py>>,
     v_goal: Option<Array<'py>>,
+    solver: &str,
+    coarse: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let (seed, n) = (spline(&scene, &B_seed)?, scene.scene.robot.n);
     let (h, limits) = (positive("h_seed", h_seed)?, self::limits(limits, n)?);
     let arm = Arm::parse(arm).map_err(value_error)?;
     let v = velocities(v_start, v_goal, n)?;
     let mode = if v.is_none() { "free" } else { "prescribed" };
+    let solver = Solver::parse(solver).map_err(value_error)?;
+    if coarse && solver == Solver::ActiveSet {
+        return Err(value_error("coarse solves are for Clarabel; the active set method has none"));
+    }
+    let options = Options { velocities: v, arm, max_solves, trace, solver, coarse };
     let shared: &PyScene = &scene;
     let run = py.detach(|| {
-        shared.on_threads(threads, || {
-            solve(&shared.scene, &seed, h, v, &limits, arm, max_solves, trace)
-        })
+        shared.on_threads(threads, || solve(&shared.scene, &seed, h, &limits, options))
     })?;
     let run = run.map_err(value_error)?;
     let duration = (seed.len() - 3) as f64;
@@ -328,6 +390,13 @@ fn solve_c2_bspline<'py>(
     out.set_item("peak_rows", run.peak_rows)?;
     out.set_item("peak_cuts", run.peak_cuts)?;
     out.set_item("iterations", run.iterations)?;
+    out.set_item("solver_iterations", run.iterations)?;
+    out.set_item("tangent_solves", run.work.tangent_solves)?;
+    out.set_item("tangents_added", run.work.tangent_solves)?;
+    out.set_item("tangents_max", run.work.tangents_max)?;
+    out.set_item("tangent_violation_max", run.work.tangent_violation_max)?;
+    out.set_item("fine_solves", run.work.fine_solves)?;
+    out.set_item("fallbacks", run.work.fallbacks)?;
     let q = run.queries;
     let counts =
         [("free", q.free), ("value", q.value), ("gradient", q.gradient), ("nodes", q.nodes)];
@@ -356,6 +425,9 @@ fn solve_c2_bspline<'py>(
         line.set_item("rows", rows_tuple(py, &step.rows, n)?)?;
         line.set_item("secant", step.secant.map(|s| (s.low, s.high, s.share)))?;
         line.set_item("leomanni", step.leomanni)?;
+        line.set_item("tangent", step.tangents > 0)?;
+        line.set_item("tangents", step.tangents)?;
+        line.set_item("fine", step.fine)?;
         line.set_item("cuts_in_force", step.cuts_in_force)?;
         let codes: Vec<u8> = step.checks.iter().map(|c| c.verdict as u8).collect();
         line.set_item("verdict", codes.into_pyarray(py))?;

@@ -127,8 +127,11 @@ solve_c2_socp(start, goal, N, limits, h_ref, path_ref, rows)
 build_c2_velocity_seed(scene, waypoints, v_start, v_goal, limits, N=32)
 solve_c2_bspline(scene, B_seed, h_seed, limits, arm="C2-TV_lerp-h3-stallsplit", max_solves=200,
                  threads=0, trace=False)
-# build_c2_cuts, solve_c2_socp and solve_c2_bspline also take v_start=None, v_goal=None,
-# and solve_c2_socp takes secant=None
+# build_c2_cuts, solve_c2_socp and solve_c2_bspline also take v_start=None, v_goal=None;
+# solve_c2_bspline takes solver="clarabel-socp", coarse=False;
+# solve_c2_socp takes secant=None, solver="clarabel-socp", tol=None
+C2Optimizer(start, goal, N, limits, h_ref, path_ref, v_start=None, v_goal=None,
+            solver="clarabel-socp").solve(rows, secant=None, tol=None)
 ```
 
 `limits` is a dict of vectors `q_min, q_max, v_max, a_max`. `rows` are `(k[m], C[m, 4, n], d[m], eps[m])`:
@@ -139,16 +142,33 @@ splits the segment. The scene's paddings apply. Each function returns a dict:
 |---|---|
 | `certify_c2_bspline` | per segment `verdict` (0 free, 1 colliding, 2 inconclusive), `u` and `q` of the witness (nan if free), `nodes`; `hits`, one per run of segments not free: `run`, `segment`, `u`, `q` |
 | `build_c2_cuts` | `hits` as from `Cutter.step`, with `width`, the part of the segment used; `cuts`: `edge`, `w`, `a`, `eps`, `normal`, `points` as `(k, u0, u1, i)`, control point `i` of the part `[u0, u1]`, and the rows `wings`; `rows`, all of them |
-| `solve_c2_socp` | `status`, `B` (`None` unless `solved`), `t1`, `t2`, `J`, `violation`, `iterations`, `seconds` (to assemble, in Clarabel) |
+| `solve_c2_socp`, `C2Optimizer.solve` | `status`, `B` (`None` unless `solved`), `t1`, `t2`, `J`, `violation`, `iterations`, `seconds` (to assemble, in the solver), `tangents_added`, `fallbacks` |
 | `build_c2_velocity_seed` | `B`, `h`, `N`, `vertices` where it stops, `segments` between them, `stubs` (where the one at the start and at the goal ends, or `None`), `shortcuts` (whether the curve goes on from there without coming back) |
-| `solve_c2_bspline` | `B_final`, `T_final`, `h`, `exit_reason`, `solves`, `accepts` as `(solve, T)`, `J_rise_max`, `peak_rows`, `peak_cuts`, `iterations`, `boundary` (`free` or `prescribed`), `leomanni_solves`, `leomanni_gap_max`, `boundary_velocity_error`, `queries` (`free`, `value`, `gradient`, `nodes`), `seconds` (`seed_check`, `certify`, `cut_build`, `socp_assemble`, `clarabel_solve`, `total`), `trace` |
+| `solve_c2_bspline` | `B_final`, `T_final`, `h`, `exit_reason`, `solves`, `accepts` as `(solve, T)`, `J_rise_max`, `peak_rows`, `peak_cuts`, `iterations` of the solver (also `solver_iterations`), `tangent_solves` (also `tangents_added`), `tangents_max` in one solve, `tangent_violation_max`, `fine_solves`, `fallbacks`, `boundary` (`free` or `prescribed`), `leomanni_solves`, `leomanni_gap_max`, `boundary_velocity_error`, `queries` (`free`, `value`, `gradient`, `nodes`), `seconds` (`seed_check`, `certify`, `cut_build`, `socp_assemble`, `clarabel_solve`, `total`), `trace` |
 
 `solve_c2_bspline` raises `ValueError` unless the seed is certified free. Its answer is always a
 certified incumbent. `exit_reason` is `converged_accept`, `converged_lower_bound`, `stalled`,
 `leomanni_stall`, `solver_failure` or `max_solves`. A `trace` entry has the solve's `status`, `candidate`, `t1`, `t2`, `T`, `J`,
 `iterations`, `rows` in force, `cuts_in_force`, `verdict` per segment, `accepted`, `hits`, `added` and
-`dropped`, and `leomanni` and `secant`, below. The result does not depend on `threads`; Clarabel always
-runs on one.
+`dropped`, `tangents` and whether there were any (`tangent`), `fine`, and `leomanni` and `secant`, below.
+The result does not depend on `threads`; the solvers always run on one. Their time is under
+`clarabel_solve`, whichever it is.
+
+**Solvers.** The optimizer has one constraint that is not linear, `t1^2 <= t2`.
+
+- `clarabel-socp`: an interior point method, with that as a cone.
+- `clarabel-qp`: the same method on a quadratic program. Tangents of `t1^2` stand in for the cone: six from
+  a tenth to twice the seed's timestep, and one more where an answer breaks the constraint by more
+  than 1e-6, relative, before anyone looks at the answer.
+- `active-set`: the same tangents, by a dual active set method that starts each solve from the working
+  set of the last. Between two solves a run mostly adds rows, and then few steps lead to the
+  new answer: it is the fastest by far. Its answers are checked for optimality, and Clarabel solves
+  what does not pass (`fallbacks`).
+
+All give the same duration to 1e-6. Runs still differ, as anything at the level of rounding changes
+which cuts are made later. With `coarse=True`, for Clarabel, a solve is first made to 1e-4 and only
+repeated to 1e-8 if the candidate is free or the run might end. `C2Optimizer` is the optimizer alone, kept
+from one solve to the next.
 
 **Velocities at the ends.** With `v_start` or `v_goal` given (one that is not is zero) the curve has these
 velocities at its ends and no acceleration there; then `N >= 4`, and the seed must have them too.

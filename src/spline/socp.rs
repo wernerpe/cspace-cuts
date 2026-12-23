@@ -22,9 +22,10 @@ use clarabel::solver::{
     SecondOrderConeT, SolverStatus,
 };
 
+use super::active_set::{Cost, Rows};
 use super::boundary::{Affine, Boundary};
 use super::curve::{Row, Spline, TO_BEZIER};
-use crate::cutbuilder::{dot, sub, TOL};
+use crate::cutbuilder::{dot, sub};
 
 /// The weight of the path length, which breaks ties between curves of equal duration.
 const ETA: f64 = 1e-4;
@@ -88,10 +89,13 @@ pub struct Solution {
     pub objective: f64,
     /// The largest violation of a row at the answer.
     pub violation: f64,
-    pub iterations: u32,
-    /// Wall time to build the matrices, and in Clarabel (s).
+    pub iterations: usize,
+    /// Wall time to build the matrices, and in the solver (s).
     pub seconds: [f64; 2],
 }
+
+/// A row `sum value x[column] <= bound` on the variables: the free points, then `t1` and `t2`, scaled.
+pub type Linear = (Vec<(usize, f64)>, f64);
 
 /// The problem without its cuts, built once.
 pub struct Problem {
@@ -100,6 +104,9 @@ pub struct Problem {
     scale: Scale,
     p: CscMatrix<f64>,
     q: Vec<f64>,
+    /// The same cost by its blocks: between free points in any one coordinate, between them and the
+    /// times, and between those.
+    blocks: Cost,
     /// The entries `(row, value)` of every column, and the right-hand sides.
     columns: Vec<Vec<(usize, f64)>>,
     b: Vec<f64>,
@@ -119,6 +126,13 @@ impl Problem {
             scale,
             p: CscMatrix::zeros((0, 0)),
             q: vec![],
+            blocks: Cost {
+                n,
+                points: vec![],
+                mixed: [vec![], vec![]],
+                times: [[0.0; 2]; 2],
+                q: vec![],
+            },
             columns: vec![vec![]; time + 2],
             b: vec![],
         };
@@ -240,40 +254,95 @@ impl Problem {
             colptr.push(rowval.len());
         }
         self.p = CscMatrix::new(time + 2, time + 2, colptr, rowval, nzval);
+        let cross = with_time[1][time];
+        self.blocks = Cost {
+            n,
+            points: p,
+            times: [[with_time[0][time], cross], [cross, with_time[1][time + 1]]],
+            mixed: with_time.map(|mut column| {
+                column.truncate(time);
+                column
+            }),
+            q: self.q.clone(),
+        };
     }
 
-    /// Solve with the rows of the cuts, and a chord if given. An error only for a row that nothing can
-    /// change.
-    pub fn solve(&self, cuts: &[Row], secant: Option<Secant>) -> Result<Solution, String> {
-        let start = Instant::now();
-        let (n, time) = (self.n, self.columns.len() - 2);
+    pub fn objective(&self, b: &Spline, t2: f64) -> f64 {
+        self.scale.objective(b, t2, &self.ends)
+    }
+
+    /// A timestep as the solver has it.
+    pub fn scaled(&self, t: f64) -> f64 {
+        t / self.scale.h
+    }
+
+    /// The columns of `t1` and `t2`.
+    pub fn time_columns(&self) -> [usize; 2] {
+        [self.columns.len() - 2, self.columns.len() - 1]
+    }
+
+    /// The cost, and the rows that are always there.
+    pub fn quadratic(&self) -> (Cost, Rows) {
+        let mut rows = vec![vec![]; self.b.len()];
+        for (c, entries) in self.columns.iter().enumerate() {
+            entries.iter().for_each(|&(row, value)| rows[row].push((c, value)));
+        }
+        let mut out = Rows::default();
+        rows.iter().zip(&self.b).for_each(|(row, b)| out.push(row, *b));
+        (self.blocks.clone(), out)
+    }
+
+    /// The row of a cut on the variables. An error if nothing can change it.
+    pub fn cut_row(&self, row: &Row) -> Result<Linear, String> {
+        let (first, count) = self.ends.free_points();
+        if first <= row.k && row.k + 4 <= first + count {
+            // Away from the ends its control points are the variables.
+            let from = (row.k - first) * self.n;
+            let used = row.c.iter().enumerate().filter(|(_, c)| **c != 0.0);
+            let entries: Vec<_> = used.map(|(i, &c)| (from + i, c)).collect();
+            return Ok((entries, -row.d - row.eps));
+        }
+        let [t1, t2] = self.time_columns();
+        let (free, own, constant) = self.ends.row(row);
+        if free.is_empty() && own == [0.0; 2] {
+            return Err("a cut row must weigh a free control point".into());
+        }
         let units = [self.scale.h, self.scale.h * self.scale.h];
+        let mut entries: Vec<(usize, f64)> =
+            free.into_iter().map(|(i, l, c)| (i * self.n + l, c)).collect();
+        for (s, column) in [t1, t2].into_iter().enumerate().filter(|&(s, _)| own[s] != 0.0) {
+            entries.push((column, own[s] * units[s]));
+        }
+        entries.sort_by_key(|e| e.0);
+        Ok((entries, -row.d - row.eps - constant))
+    }
+
+    pub fn chord_row(&self, Secant { low, high, share }: Secant) -> Linear {
+        let ([t1, t2], h) = (self.time_columns(), self.scale.h);
+        let slope = 1.0 / (high.sqrt() + low.sqrt());
+        let entries = vec![(t1, -1.0), (t2, share * slope * (h * h) / h)];
+        (entries, -share * (low.sqrt() - low * slope) / h)
+    }
+
+    /// Solve with more rows by Clarabel to the tolerance `tol`, with the cone `t1^2 <= t2` or without it.
+    pub fn clarabel(&self, more: &[Linear], cone: bool, tol: f64) -> Result<Solution, String> {
+        let start = Instant::now();
+        let [time, _] = self.time_columns();
         let mut b = self.b.clone();
         let mut added: Vec<Vec<(usize, f64)>> = vec![vec![]; time + 2];
-        for row in cuts {
-            let (free, own, constant) = self.ends.row(row);
-            if free.is_empty() && own == [0.0; 2] {
-                return Err("a cut row must weigh a free control point".into());
-            }
-            for (i, l, c) in free {
-                added[i * n + l].push((b.len(), c));
-            }
-            for s in (0..2).filter(|&s| own[s] != 0.0) {
-                added[time + s].push((b.len(), own[s] * units[s]));
-            }
-            b.push(-row.d - row.eps - constant);
-        }
-        if let Some(Secant { low, high, share }) = secant {
-            let slope = 1.0 / (high.sqrt() + low.sqrt());
-            added[time].push((b.len(), -1.0));
-            added[time + 1].push((b.len(), share * slope * units[1] / units[0]));
-            b.push(-share * (low.sqrt() - low * slope) / units[0]);
+        for (entries, rhs) in more {
+            entries.iter().for_each(|&(c, value)| added[c].push((b.len(), value)));
+            b.push(*rhs);
         }
         let linear = b.len();
-        // t1^2 <= t2 as |(2 t1, t2 - 1)| <= t2 + 1.
-        added[time].push((linear + 1, -2.0));
-        added[time + 1].extend([(linear, -1.0), (linear + 2, -1.0)]);
-        b.extend([1.0, 0.0, -1.0]);
+        let mut cones = vec![NonnegativeConeT(linear)];
+        if cone {
+            // t1^2 <= t2 as |(2 t1, t2 - 1)| <= t2 + 1.
+            added[time].push((linear + 1, -2.0));
+            added[time + 1].extend([(linear, -1.0), (linear + 2, -1.0)]);
+            b.extend([1.0, 0.0, -1.0]);
+            cones.push(SecondOrderConeT(3));
+        }
         let entries = |c: usize| self.columns[c].iter().chain(&added[c]);
         let (mut colptr, mut rowval, mut nzval) = (vec![0], vec![], vec![]);
         for c in 0..time + 2 {
@@ -285,46 +354,61 @@ impl Problem {
         let settings: DefaultSettings<f64> = DefaultSettingsBuilder::default()
             .verbose(false)
             .direct_solve_method("qdldl".into())
-            .tol_feas(TOL)
-            .tol_gap_abs(TOL)
-            .tol_gap_rel(TOL)
+            .tol_feas(tol)
+            .tol_gap_abs(tol)
+            .tol_gap_rel(tol)
             // Many nearly equal rows make the system ill-conditioned; the default is 1e-13.
             .iterative_refinement_reltol(1e-14)
             .build()
             .map_err(|e| e.to_string())?;
         let assembled = start.elapsed().as_secs_f64();
-        let cones = [NonnegativeConeT(linear), SecondOrderConeT(3)];
         let mut solver = DefaultSolver::new(&self.p, &self.q, &a, &b, &cones, settings)
             .map_err(|e| e.to_string())?;
         solver.solve();
         let seconds = [assembled, start.elapsed().as_secs_f64() - assembled];
         let answer = &solver.solution;
+        let status = snake(&format!("{:?}", answer.status));
+        let x = (answer.status == SolverStatus::Solved).then_some(&answer.x[..]);
+        Ok(self.solution(status, x, more, cone, answer.iterations as usize, seconds))
+    }
+
+    /// The solution at the variables `x`, if there is one. How far it breaks the time ladder is only
+    /// counted if it had the cone.
+    pub fn solution(
+        &self,
+        status: String,
+        x: Option<&[f64]>,
+        more: &[Linear],
+        cone: bool,
+        iterations: usize,
+        seconds: [f64; 2],
+    ) -> Solution {
         let nan = f64::NAN;
         let mut out = Solution {
-            status: snake(&format!("{:?}", answer.status)),
+            status,
             b: None,
             t1: nan,
             t2: nan,
             objective: nan,
             violation: nan,
-            iterations: answer.iterations,
+            iterations,
             seconds,
         };
-        if answer.status != SolverStatus::Solved {
-            return Ok(out);
-        }
-        let x = &answer.x;
-        (out.t1, out.t2) = (x[time] * units[0], x[time + 1] * units[1]);
+        let Some(x) = x else { return out };
+        let ([time, _], h) = (self.time_columns(), self.scale.h);
+        (out.t1, out.t2) = (x[time] * h, x[time + 1] * (h * h));
         let points = self.spline(x, [out.t1, out.t2]);
         out.objective = self.scale.objective(&points, out.t2, &self.ends);
-        let mut lhs = vec![0.0; b.len()];
+        let mut lhs = vec![0.0; self.b.len()];
         for (c, x) in x.iter().enumerate() {
-            entries(c).for_each(|&(row, value)| lhs[row] += value * x);
+            self.columns[c].iter().for_each(|&(row, value)| lhs[row] += value * x);
         }
-        let over = lhs.iter().zip(&b).take(linear).map(|(l, b)| l - b);
-        out.violation = over.fold(x[time] * x[time] - x[time + 1], f64::max).max(0.0);
+        let over = lhs.iter().zip(&self.b).map(|(l, b)| l - b);
+        let more = more.iter().map(|(row, b)| row.iter().map(|(c, v)| v * x[*c]).sum::<f64>() - b);
+        let ladder = if cone { x[time] * x[time] - x[time + 1] } else { 0.0 };
+        out.violation = over.chain(more).fold(ladder, f64::max).max(0.0);
         out.b = Some(points);
-        Ok(out)
+        out
     }
 
     /// All control points from the free ones and the times.
@@ -356,6 +440,16 @@ fn snake(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cutbuilder::TOL;
+
+    impl Problem {
+        fn solve(&self, cuts: &[Row], secant: Option<Secant>) -> Result<Solution, String> {
+            let mut more = cuts.iter().map(|c| self.cut_row(c)).collect::<Result<Vec<_>, _>>()?;
+            more.extend(secant.map(|s| self.chord_row(s)));
+            self.clarabel(&more, true, TOL)
+        }
+    }
+
     use crate::spline::boundary::BoundaryAccelMode;
     use crate::spline::curve::tests::vector;
     use crate::spline::curve::{bezier, point_row, Plane};
