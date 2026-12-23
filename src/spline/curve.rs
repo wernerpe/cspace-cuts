@@ -75,12 +75,6 @@ pub fn part_weights(part: [f64; 2]) -> Weights {
         .map(|row| std::array::from_fn(|c| (0..4).map(|i| row[i] * TO_BEZIER[i][c]).sum()))
 }
 
-/// Whether a combination of the Bezier control points of segment `k` that uses those in `on` is a
-/// fixed end of the curve: the start and the goal are the first and the last two.
-pub fn fixed(k: usize, on: [bool; 4], segments: usize) -> bool {
-    k == 0 && !on[2] && !on[3] || k == segments - 1 && !on[0] && !on[1]
-}
-
 /// `sum_j c_j . B_{k + j} + d <= -eps`, `c` the four `c_j` one after the other. The first of them is
 /// not zero, so that a row on a point that two segments share is one row.
 #[derive(Clone, Debug, PartialEq, PartialOrd)]
@@ -131,27 +125,21 @@ pub fn same_plane(p: &Plane, q: &Plane) -> bool {
     norm(&sub(&p.a, &q.a)) < SAME_PLANE && (p.b - q.b).abs() < SAME_PLANE
 }
 
-/// The rows that hold the plane turning linearly from `start` to `end` on the whole of segment `k`,
-/// each with whether it rests on fixed points alone.
+/// The rows that hold the plane turning linearly from `start` to `end` on the whole of segment `k`.
 ///
 /// `a(u) . q(u) + b(u)` is a quartic; its five Bernstein coefficients
 /// `((4 - r) (a_0 . Q_r + b_0) + r (a_1 . Q_{r-1} + b_1)) / 4` bound it. When the planes are one, the
 /// four control points `Q_i` have to be behind it.
-pub fn moving(k: usize, start: &Plane, end: &Plane, eps: f64, segments: usize) -> Vec<(Row, bool)> {
+pub fn moving(k: usize, start: &Plane, end: &Plane, eps: f64) -> Vec<Row> {
     if same_plane(start, end) {
-        let row = |i: usize| {
-            let on = std::array::from_fn(|c| c == i);
-            (point_row(k, &TO_BEZIER[i], start, eps), fixed(k, on, segments))
-        };
-        return (0..4).map(row).collect();
+        return TO_BEZIER.iter().map(|weights| point_row(k, weights, start, eps)).collect();
     }
     let row = |r: usize| {
-        let (mut c, mut d, mut on) = (vec![0.0; 4 * start.a.len()], 0.0, [false; 4]);
+        let (mut c, mut d) = (vec![0.0; 4 * start.a.len()], 0.0);
         let mut add = |w: f64, i: usize, plane: &Plane| {
             let entries = TO_BEZIER[i].iter().flat_map(|t| plane.a.iter().map(move |a| w * t * a));
             c.iter_mut().zip(entries).for_each(|(c, x)| *c += x);
             d += w * plane.b;
-            on[i] = true;
         };
         if r < 4 {
             add((4 - r) as f64 / 4.0, r, start);
@@ -159,7 +147,7 @@ pub fn moving(k: usize, start: &Plane, end: &Plane, eps: f64, segments: usize) -
         if r > 0 {
             add(r as f64 / 4.0, r - 1, end);
         }
-        (Row::new(k, c, d, eps), fixed(k, on, segments))
+        Row::new(k, c, d, eps)
     };
     (0..5).map(row).collect()
 }
@@ -167,6 +155,7 @@ pub fn moving(k: usize, start: &Plane, end: &Plane, eps: f64, segments: usize) -
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::spline::boundary::Boundary;
     use crate::testing::Rng;
 
     pub fn vector(rng: &mut Rng, n: usize) -> Vec<f64> {
@@ -231,9 +220,9 @@ pub mod tests {
                 end = Plane { a: start.a.clone(), b: start.b + 1e-7 };
             }
             let k = trial % 5;
-            let rows = moving(k, &start, &end, 0.0, 5);
+            let rows = moving(k, &start, &end, 0.0);
             assert_eq!(rows.len(), if trial % 5 == 0 { 4 } else { 5 });
-            let margins: Vec<f64> = rows.iter().map(|r| r.0.margin(&b)).collect();
+            let margins: Vec<f64> = rows.iter().map(|r| r.margin(&b)).collect();
             let least = margins.iter().copied().fold(f64::INFINITY, f64::min);
             for i in 0..=100 {
                 let u = i as f64 / 100.0;
@@ -245,8 +234,9 @@ pub mod tests {
                     assert!((value + sum).abs() < 1e-14, "{value} {sum}");
                 }
             }
-            // Fixed: the first two control points of the curve, and its last two.
-            let count = rows.iter().filter(|r| r.1).count();
+            // At rest the first two control points of the curve, and its last two, are fixed.
+            let ends = Boundary::at_rest(&[0.0; 4], &[1.0; 4], 5);
+            let count = rows.iter().filter(|r| ends.is_constant(r)).count();
             assert_eq!(count, if k == 0 || k == 4 { 2 } else { 0 });
         }
     }

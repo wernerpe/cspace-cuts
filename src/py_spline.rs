@@ -1,20 +1,32 @@
 //! The Python functions on splines (`docs/snapshot.md`).
 
 use numpy::{IntoPyArray, PyArrayMethods};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
 use crate::cutbuilder::witness;
 use crate::py::{hit_dict, ints, kind, matrix, value_error, Array, PyScene};
-use crate::spline::curve::Row;
+use crate::spline::boundary::Boundary;
+use crate::spline::curve::{bezier, Row};
 use crate::spline::cuts::{certify, reject, rows, Arm, Cut};
-use crate::spline::socp::{Limits, Problem, Scale};
+use crate::spline::seed::{build, SeedError};
+use crate::spline::socp::{Limits, Problem, Scale, Secant};
 use crate::spline::solve::solve;
+
+pyo3::create_exception!(
+    cspace_cuts,
+    SeedStubCollision,
+    PyValueError,
+    "No seed: the straight way out of the start or into the goal at the given velocity is blocked."
+);
 
 pub fn add_to(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(certify_c2_bspline, m)?)?;
     m.add_function(wrap_pyfunction!(build_c2_cuts, m)?)?;
     m.add_function(wrap_pyfunction!(solve_c2_socp, m)?)?;
+    m.add_function(wrap_pyfunction!(build_c2_velocity_seed, m)?)?;
+    m.add("SeedStubCollision", m.py().get_type::<SeedStubCollision>())?;
     m.add_function(wrap_pyfunction!(solve_c2_bspline, m)?)
 }
 
@@ -46,6 +58,26 @@ fn vector(name: &str, x: &Array, n: Option<usize>) -> PyResult<Vec<f64>> {
         return Err(value_error(format!("{name} must be a vector of {n} finite entries")));
     }
     Ok(x.iter().copied().collect())
+}
+
+/// The velocities at the two ends; `None` if neither is given, one that is not is zero.
+fn velocities(
+    start: Option<Array>,
+    goal: Option<Array>,
+    n: usize,
+) -> PyResult<Option<[Vec<f64>; 2]>> {
+    if start.is_none() && goal.is_none() {
+        return Ok(None);
+    }
+    let read = |name, v: Option<Array>| v.map_or(Ok(vec![0.0; n]), |v| vector(name, &v, Some(n)));
+    Ok(Some([read("v_start", start)?, read("v_goal", goal)?]))
+}
+
+fn boundary(q: [Vec<f64>; 2], v: Option<[Vec<f64>; 2]>, segments: usize) -> Boundary {
+    match v {
+        None => Boundary::at_rest(&q[0], &q[1], segments),
+        Some(v) => Boundary::moving(q, v, segments),
+    }
 }
 
 /// `{q_min, q_max, v_max, a_max}`.
@@ -158,8 +190,9 @@ fn certify_c2_bspline<'py>(
 
 /// The cuts of a candidate against a free incumbent, none being in force.
 #[pyfunction]
-#[pyo3(signature = (scene, B_inc, B_cand, arm = "C2-TV_lerp-h3-stallsplit", threads = 0))]
-#[allow(non_snake_case)]
+#[pyo3(signature = (scene, B_inc, B_cand, arm = "C2-TV_lerp-h3-stallsplit", threads = 0,
+                    v_start = None, v_goal = None))]
+#[allow(non_snake_case, clippy::too_many_arguments)]
 fn build_c2_cuts<'py>(
     py: Python<'py>,
     scene: PyRef<'py, PyScene>,
@@ -167,18 +200,26 @@ fn build_c2_cuts<'py>(
     B_cand: Array<'py>,
     arm: &str,
     threads: usize,
+    v_start: Option<Array<'py>>,
+    v_goal: Option<Array<'py>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let (inc, cand) = (spline(&scene, &B_inc)?, spline(&scene, &B_cand)?);
     if inc.len() != cand.len() {
         return Err(value_error("B_inc and B_cand need the same number of control points"));
     }
     let (arm, n) = (Arm::parse(arm).map_err(value_error)?, scene.scene.robot.n);
+    let count = inc.len() - 3;
+    let ends = boundary(
+        [bezier(&inc, 0).remove(0), bezier(&inc, count - 1).remove(3)],
+        velocities(v_start, v_goal, n)?,
+        count,
+    );
     let shared: &PyScene = &scene;
     let (hits, cuts) = py.detach(|| {
         shared.on_threads(threads, || {
             let checks = certify(&shared.scene, &cand);
             let mut cuts = vec![];
-            (reject(&shared.scene, arm, &inc, &cand, &checks, &mut cuts), cuts)
+            (reject(&shared.scene, arm, &ends, &inc, &cand, &checks, &mut cuts), cuts)
         })
     })?;
     let out = PyDict::new(py);
@@ -192,7 +233,8 @@ fn build_c2_cuts<'py>(
 
 /// One solve of the optimizer.
 #[pyfunction]
-#[pyo3(signature = (start, goal, N, limits, h_ref, path_ref, rows))]
+#[pyo3(signature = (start, goal, N, limits, h_ref, path_ref, rows, v_start = None, v_goal = None,
+                    secant = None))]
 #[allow(non_snake_case, clippy::too_many_arguments)]
 fn solve_c2_socp<'py>(
     py: Python<'py>,
@@ -203,6 +245,9 @@ fn solve_c2_socp<'py>(
     h_ref: f64,
     path_ref: f64,
     rows: &Bound<'py, PyAny>,
+    v_start: Option<Array<'py>>,
+    v_goal: Option<Array<'py>>,
+    secant: Option<(f64, f64, f64)>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let start = vector("start", &start, None)?;
     let n = start.len();
@@ -210,10 +255,20 @@ fn solve_c2_socp<'py>(
     if N < 3 || n == 0 {
         return Err(value_error("a spline needs N >= 3 segments and a coordinate"));
     }
-    let limits = self::limits(limits, n)?;
+    let (limits, v) = (self::limits(limits, n)?, velocities(v_start, v_goal, n)?);
+    if v.is_some() && N < 4 {
+        return Err(value_error("prescribed velocities need N >= 4 segments"));
+    }
+    let secant = secant.map(|(low, high, share)| Secant { low, high, share });
+    if secant.is_some_and(|s| !(s.low >= 0.0 && s.high >= s.low && s.high > 0.0 && s.share > 0.0)) {
+        return Err(value_error(
+            "secant is (t2_lb, t2_inc, rho) with 0 <= t2_lb <= t2_inc, rho > 0",
+        ));
+    }
+    let ends = boundary([start, goal], v, N);
     let scale = Scale { h: positive("h_ref", h_ref)?, path: positive("path_ref", path_ref)? };
     let rows = read_rows(rows, N, n)?;
-    let answer = py.detach(|| Problem::new(&start, &goal, N, &limits, scale).solve(&rows));
+    let answer = py.detach(|| Problem::new(ends, &limits, scale)?.solve(&rows, secant));
     let answer = answer.map_err(value_error)?;
     let out = PyDict::new(py);
     out.set_item("status", answer.status)?;
@@ -230,7 +285,7 @@ fn solve_c2_socp<'py>(
 /// The whole outer loop from a free seed at timestep `h_seed`.
 #[pyfunction]
 #[pyo3(signature = (scene, B_seed, h_seed, limits, arm = "C2-TV_lerp-h3-stallsplit",
-                    max_solves = 200, threads = 0, trace = false))]
+                    max_solves = 200, threads = 0, trace = false, v_start = None, v_goal = None))]
 #[allow(non_snake_case, clippy::too_many_arguments)]
 fn solve_c2_bspline<'py>(
     py: Python<'py>,
@@ -242,14 +297,19 @@ fn solve_c2_bspline<'py>(
     max_solves: usize,
     threads: usize,
     trace: bool,
+    v_start: Option<Array<'py>>,
+    v_goal: Option<Array<'py>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let (seed, n) = (spline(&scene, &B_seed)?, scene.scene.robot.n);
     let (h, limits) = (positive("h_seed", h_seed)?, self::limits(limits, n)?);
     let arm = Arm::parse(arm).map_err(value_error)?;
+    let v = velocities(v_start, v_goal, n)?;
+    let mode = if v.is_none() { "free" } else { "prescribed" };
     let shared: &PyScene = &scene;
     let run = py.detach(|| {
-        shared
-            .on_threads(threads, || solve(&shared.scene, &seed, h, &limits, arm, max_solves, trace))
+        shared.on_threads(threads, || {
+            solve(&shared.scene, &seed, h, v, &limits, arm, max_solves, trace)
+        })
     })?;
     let run = run.map_err(value_error)?;
     let duration = (seed.len() - 3) as f64;
@@ -261,6 +321,10 @@ fn solve_c2_bspline<'py>(
     out.set_item("solves", run.solves)?;
     out.set_item("accepts", run.accepts)?;
     out.set_item("J_rise_max", run.j_rise_max)?;
+    out.set_item("boundary", mode)?;
+    out.set_item("leomanni_solves", run.leomanni_solves)?;
+    out.set_item("leomanni_gap_max", run.leomanni_gap_max)?;
+    out.set_item("boundary_velocity_error", run.boundary_velocity_error)?;
     out.set_item("peak_rows", run.peak_rows)?;
     out.set_item("peak_cuts", run.peak_cuts)?;
     out.set_item("iterations", run.iterations)?;
@@ -290,6 +354,8 @@ fn solve_c2_bspline<'py>(
         line.set_item("J", answer.objective)?;
         line.set_item("iterations", answer.iterations)?;
         line.set_item("rows", rows_tuple(py, &step.rows, n)?)?;
+        line.set_item("secant", step.secant.map(|s| (s.low, s.high, s.share)))?;
+        line.set_item("leomanni", step.leomanni)?;
         line.set_item("cuts_in_force", step.cuts_in_force)?;
         let codes: Vec<u8> = step.checks.iter().map(|c| c.verdict as u8).collect();
         line.set_item("verdict", codes.into_pyarray(py))?;
@@ -301,5 +367,40 @@ fn solve_c2_bspline<'py>(
         steps.push(line);
     }
     out.set_item("trace", steps)?;
+    Ok(out)
+}
+
+/// A free spline along the waypoints, stopping at each, with the given velocities at its ends.
+#[pyfunction]
+#[pyo3(signature = (scene, waypoints, v_start, v_goal, limits, N = 32))]
+#[allow(non_snake_case)]
+fn build_c2_velocity_seed<'py>(
+    py: Python<'py>,
+    scene: PyRef<'py, PyScene>,
+    waypoints: Array<'py>,
+    v_start: Option<Array<'py>>,
+    v_goal: Option<Array<'py>>,
+    limits: &Bound<'py, PyDict>,
+    N: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (waypoints, n) = (scene.batch(&waypoints)?, scene.scene.robot.n);
+    let limits = self::limits(limits, n)?;
+    let v = velocities(v_start, v_goal, n)?.unwrap_or_else(|| [vec![0.0; n], vec![0.0; n]]);
+    let shared: &PyScene = &scene;
+    let seed =
+        py.detach(|| shared.on_threads(1, || build(&shared.scene, &waypoints, &v, &limits, N)))?;
+    let seed = seed.map_err(|e| match e {
+        SeedError::Stub(text) => SeedStubCollision::new_err(text),
+        SeedError::Other(text) => value_error(text),
+    })?;
+    let out = PyDict::new(py);
+    out.set_item("N", seed.b.len() - 3)?;
+    out.set_item("B", matrix(py, &seed.b, n)?)?;
+    out.set_item("h", seed.h)?;
+    let [start, goal] = seed.stubs.map(|s| s.map(|s| s.into_pyarray(py)));
+    out.set_item("stubs", (start, goal))?;
+    out.set_item("shortcuts", (seed.shortcuts[0], seed.shortcuts[1]))?;
+    out.set_item("vertices", matrix(py, &seed.vertices, n)?)?;
+    out.set_item("segments", seed.segments)?;
     Ok(out)
 }

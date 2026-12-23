@@ -117,14 +117,18 @@ alive but does not copy it. A scene that changes makes the cuts and the incumben
 ### Splines
 
 Minimum time on C2 uniform cubic B-splines. A curve of `N >= 3` segments of equal
-duration `h` has the control points `B[N + 3, n]`; it is at rest at both ends.
+duration `h` has the control points `B[N + 3, n]`. By default it is at rest at both ends, with
+whatever acceleration is fastest there.
 
 ```python
 certify_c2_bspline(scene, B, threads=0)
 build_c2_cuts(scene, B_inc, B_cand, arm="C2-TV_lerp-h3-stallsplit", threads=0)
 solve_c2_socp(start, goal, N, limits, h_ref, path_ref, rows)
+build_c2_velocity_seed(scene, waypoints, v_start, v_goal, limits, N=32)
 solve_c2_bspline(scene, B_seed, h_seed, limits, arm="C2-TV_lerp-h3-stallsplit", max_solves=200,
                  threads=0, trace=False)
+# build_c2_cuts, solve_c2_socp and solve_c2_bspline also take v_start=None, v_goal=None,
+# and solve_c2_socp takes secant=None
 ```
 
 `limits` is a dict of vectors `q_min, q_max, v_max, a_max`. `rows` are `(k[m], C[m, 4, n], d[m], eps[m])`:
@@ -136,10 +140,26 @@ splits the segment. The scene's paddings apply. Each function returns a dict:
 | `certify_c2_bspline` | per segment `verdict` (0 free, 1 colliding, 2 inconclusive), `u` and `q` of the witness (nan if free), `nodes`; `hits`, one per run of segments not free: `run`, `segment`, `u`, `q` |
 | `build_c2_cuts` | `hits` as from `Cutter.step`, with `width`, the part of the segment used; `cuts`: `edge`, `w`, `a`, `eps`, `normal`, `points` as `(k, u0, u1, i)`, control point `i` of the part `[u0, u1]`, and the rows `wings`; `rows`, all of them |
 | `solve_c2_socp` | `status`, `B` (`None` unless `solved`), `t1`, `t2`, `J`, `violation`, `iterations`, `seconds` (to assemble, in Clarabel) |
-| `solve_c2_bspline` | `B_final`, `T_final`, `h`, `exit_reason`, `solves`, `accepts` as `(solve, T)`, `J_rise_max`, `peak_rows`, `peak_cuts`, `iterations`, `queries` (`free`, `value`, `gradient`, `nodes`), `seconds` (`seed_check`, `certify`, `cut_build`, `socp_assemble`, `clarabel_solve`, `total`), `trace` |
+| `build_c2_velocity_seed` | `B`, `h`, `N`, `vertices` where it stops, `segments` between them, `stubs` (where the one at the start and at the goal ends, or `None`), `shortcuts` (whether the curve goes on from there without coming back) |
+| `solve_c2_bspline` | `B_final`, `T_final`, `h`, `exit_reason`, `solves`, `accepts` as `(solve, T)`, `J_rise_max`, `peak_rows`, `peak_cuts`, `iterations`, `boundary` (`free` or `prescribed`), `leomanni_solves`, `leomanni_gap_max`, `boundary_velocity_error`, `queries` (`free`, `value`, `gradient`, `nodes`), `seconds` (`seed_check`, `certify`, `cut_build`, `socp_assemble`, `clarabel_solve`, `total`), `trace` |
 
 `solve_c2_bspline` raises `ValueError` unless the seed is certified free. Its answer is always a
 certified incumbent. `exit_reason` is `converged_accept`, `converged_lower_bound`, `stalled`,
-`solver_failure` or `max_solves`. A `trace` entry has the solve's `status`, `candidate`, `t1`, `t2`, `T`, `J`,
+`leomanni_stall`, `solver_failure` or `max_solves`. A `trace` entry has the solve's `status`, `candidate`, `t1`, `t2`, `T`, `J`,
 `iterations`, `rows` in force, `cuts_in_force`, `verdict` per segment, `accepted`, `hits`, `added` and
-`dropped`. The result does not depend on `threads`; Clarabel always runs on one.
+`dropped`, and `leomanni` and `secant`, below. The result does not depend on `threads`; Clarabel always
+runs on one.
+
+**Velocities at the ends.** With `v_start` or `v_goal` given (one that is not is zero) the curve has these
+velocities at its ends and no acceleration there; then `N >= 4`, and the seed must have them too.
+`build_c2_velocity_seed` makes one from a collision-free polyline: it leaves and arrives on straight
+stubs and stops at every vertex. It uses more segments than asked, up to 64, if the legs do not fit or
+to shorten a blocked stub, and raises `SeedStubCollision`, a `ValueError`, if a stub is blocked anyway.
+With velocities of zero it is a seed for either mode.
+
+The curve has the velocity `v` where `t1` is the timestep, but the cone only gives `t1 <= sqrt(t2)`. A
+candidate short of that by more than 1e-4, relative, is not checked for collisions. Instead `t1` is
+held above a chord of the square root, `secant = (t2_lb, t2_inc, rho)`:
+`t1 >= rho (sqrt(t2_lb) + (t2 - t2_lb) / (sqrt(t2_inc) + sqrt(t2_lb)))`. Such solves are counted in
+`leomanni_solves`. So the velocities of the answer are within 1e-4 of the given ones, relative, and never
+larger; `boundary_velocity_error` has the difference, relative to `max(1, |v|)`.

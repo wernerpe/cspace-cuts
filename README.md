@@ -15,8 +15,9 @@ cutting-plane trajectory optimization for robot arms. Rust, with Python bindings
   polylines and C2 cubic B-splines, and a complete minimum-time spline planner on
   [Clarabel](https://github.com/oxfordcontrol/Clarabel.rs).
 
-Shapes are spheres and boxes. Joints are revolute, prismatic and fixed, in a tree. The planner needs a
-collision-free spline to start from, and improves it.
+Shapes are spheres and boxes. Joints are revolute, prismatic and fixed, in a tree. The planner starts
+from a collision-free polyline, turned into a spline by `build_c2_velocity_seed`, and improves it. It can
+start and end at rest or with given velocities.
 
 ## Install
 
@@ -51,8 +52,10 @@ scene.set_world_padding(0.005)
 distance, gradient, mask = scene.distance_and_grad(Q)       # Q: [B, n]
 verdict, where, q, work = scene.certify_path(Q)             # 0 free, 1 colliding, 2 too close to say
 
-result = cspace_cuts.solve_c2_bspline(
-    scene, B_seed, h_seed, dict(q_min=q_min, q_max=q_max, v_max=v_max, a_max=a_max))
+limits = dict(q_min=q_min, q_max=q_max, v_max=v_max, a_max=a_max)
+rest = np.zeros(scene.n)
+seed = cspace_cuts.build_c2_velocity_seed(scene, waypoints, rest, rest, limits)
+result = cspace_cuts.solve_c2_bspline(scene, seed["B"], seed["h"], limits)
 result["B_final"], result["T_final"], result["exit_reason"]
 ```
 

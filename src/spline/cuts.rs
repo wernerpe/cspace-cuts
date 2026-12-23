@@ -6,9 +6,10 @@
 
 use rayon::prelude::*;
 
+use super::boundary::Boundary;
 use super::curve::{
-    bezier, distinct, fixed, junction, moving, part_weights, point, point_row, points, restriction,
-    same_plane, segments, Plane, Row, Spline,
+    bezier, distinct, junction, moving, part_weights, point, point_row, points, same_plane,
+    segments, Plane, Row, Spline,
 };
 use crate::certify::EdgeCheck;
 use crate::cutbuilder::normal::{choose, minus_gradient};
@@ -93,6 +94,7 @@ pub fn certify(oracle: &impl ConstraintOracle, b: &Spline) -> Vec<EdgeCheck> {
 pub fn reject(
     oracle: &impl ConstraintOracle,
     arm: Arm,
+    ends: &Boundary,
     inc: &Spline,
     cand: &Spline,
     checks: &[EdgeCheck],
@@ -104,7 +106,7 @@ pub fn reject(
         .with_max_len(1)
         .map(|&run| {
             let hit = witness::hit(oracle, run, |k, u| point(inc, k, u), checks);
-            build(oracle, arm, inc, hit)
+            build(oracle, arm, ends, inc, hit)
         })
         .collect();
     let add = |(mut handled, cut): (Handled, Option<Cut>)| {
@@ -129,6 +131,7 @@ fn around(u: f64, width: f64) -> [f64; 2] {
 fn build(
     oracle: &impl ConstraintOracle,
     arm: Arm,
+    ends: &Boundary,
     inc: &Spline,
     hit: Hit,
 ) -> (Handled, Option<Cut>) {
@@ -160,8 +163,6 @@ fn build(
     let (Some(a), Some(m_ref), None) = (handled.normal.a.clone(), m_ref, no_cut) else {
         return (handled, None);
     };
-    let own = restriction(part);
-    let on = |i: usize| own[i].map(|w| w != 0.0);
     let mut cut = Cut {
         segment: k,
         w: handled.hit.w.clone(),
@@ -169,18 +170,21 @@ fn build(
         eps: EPS_CAP.min(0.5 * m_ref),
         normal: handled.normal.kind,
         part,
-        points: (0..4).filter(|&i| !fixed(k, on(i), segments(inc))).collect(),
+        points: vec![],
         wings: vec![],
     };
+    let (weights, plane) = (part_weights(part), cut.plane());
+    let holds = |i: &usize| !ends.is_constant(&point_row(k, &weights[*i], &plane, cut.eps));
+    cut.points = (0..4).filter(holds).collect();
     let last = segments(inc);
     let (left, right) = (k.saturating_sub(REACH), last.min(k + 1 + REACH));
     let mut turning = vec![];
     for (inner, outer) in [(k, left), (k + 1, right)] {
-        handled.wings.push(wing(oracle, &handled.hit, inc, &cut, inner, outer, &mut turning));
+        handled.wings.push(wing(oracle, &handled.hit, inc, &cut, [inner, outer], &mut turning));
     }
     let core = cut.core_rows();
     cut.wings = distinct(turning);
-    cut.wings.retain(|r| !core.contains(r));
+    cut.wings.retain(|r| !core.contains(r) && !ends.is_constant(r));
     (handled, Some(cut))
 }
 
@@ -191,8 +195,7 @@ fn wing(
     hit: &Hit,
     inc: &Spline,
     cut: &Cut,
-    inner: usize,
-    outer: usize,
+    [inner, outer]: [usize; 2],
     rows: &mut Vec<Row>,
 ) -> Wing {
     let knots = [inner.min(outer), inner.max(outer)];
@@ -224,14 +227,14 @@ fn wing(
         let next = if outer > inner { j + 1 } else { j - 1 };
         let k = j.min(next);
         let (start, end) = (plane(k), plane(k + 1));
-        let held = moving(k, &start, &end, cut.eps, segments(inc));
+        let held = moving(k, &start, &end, cut.eps);
         // The incumbent must satisfy every one of them, or the wing ends here.
-        if held.iter().any(|(row, _)| row.margin(inc) - cut.eps < -TOL) {
+        if held.iter().any(|row| row.margin(inc) - cut.eps < -TOL) {
             break;
         }
         wing.edges += 1;
         wing.cross_omitted += same_plane(&start, &end) as usize;
-        rows.extend(held.into_iter().filter(|(_, fixed)| !fixed).map(|(row, _)| row));
+        rows.extend(held);
         j = next;
     }
     wing
@@ -287,9 +290,10 @@ mod tests {
             if own.iter().any(|c| c.witness.is_some()) {
                 continue;
             }
+            let ends = Boundary::at_rest(&bezier(&inc, 0)[0], &bezier(&inc, 6)[3], 7);
             let run = |arm: Arm| {
                 let mut cuts = vec![];
-                let hits = reject(&oracle, arm, &inc, &cand, &checks, &mut cuts);
+                let hits = reject(&oracle, arm, &ends, &inc, &cand, &checks, &mut cuts);
                 (hits, cuts)
             };
             let ((plain, plain_cuts), (hits, cuts)) = (run(Arm::Plain), run(Arm::StallSplit));
@@ -327,7 +331,7 @@ mod tests {
             assert!(rows(&cuts).iter().all(|r| r.margin(&inc) >= r.eps - 2.0 * TOL));
             // The same candidate again adds nothing.
             let mut again = cuts.clone();
-            let hits = reject(&oracle, Arm::StallSplit, &inc, &cand, &checks, &mut again);
+            let hits = reject(&oracle, Arm::StallSplit, &ends, &inc, &cand, &checks, &mut again);
             assert!(again.len() == cuts.len() && hits.iter().all(|h| h.no_cut.is_some()));
         }
         assert!(
