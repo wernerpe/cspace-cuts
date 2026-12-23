@@ -1,0 +1,7 @@
+/target
+/.venv
+__pycache__
+*.so
+/scratch
+.pytest_cache
+.ruff_cache

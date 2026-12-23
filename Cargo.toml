@@ -1,0 +1,30 @@
+[package]
+name = "cspace-cuts"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/wernerpe/cspace-cuts"
+description = "Continuous collision checking, signed distance gradients and cutting planes in configuration space"
+
+[lib]
+name = "cspace_cuts"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+python = ["dep:pyo3", "dep:numpy", "dep:serde_json"]
+
+[dependencies]
+# Its only use of BLAS and other linear solvers is behind features; `serde` it does not build without.
+clarabel = { version = "=0.11.1", default-features = false, features = ["serde"] }
+numpy = { version = "0.27", optional = true }
+pyo3 = { version = "0.27", optional = true, features = ["extension-module", "abi3-py310"] }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"], optional = true }
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
